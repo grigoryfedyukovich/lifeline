@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Honor stable non-nil queue guards when verifying that an optional worker pool is joined.
 - Resolve goroutine launches through single-assignment local closures, including their captured context stop signals.
 
 ## 0.2.0 — 2026-11-14

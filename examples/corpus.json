@@ -259,6 +259,18 @@
         "StartEndlessWorker"
       ],
       "unsupported_targets": 0
+    },
+    {
+      "name": "join_optional_worker_pool",
+      "feature": "A non-nil queue guard preserves the join of an optional worker pool",
+      "source": "Mutation Judge e0d6f99078fa5897a92c74069516c1e680077aa8, internal/workspace/workspace.go:762",
+      "rules": [
+        "LL1003"
+      ],
+      "functions": [
+        "StartPartial"
+      ],
+      "unsupported_targets": 0
     }
   ]
 }

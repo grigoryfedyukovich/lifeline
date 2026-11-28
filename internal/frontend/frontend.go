@@ -8701,6 +8701,8 @@ func (b *builder) computeOrdering(groups []*groupState, cancels []*cancelState, 
 	stopWrapperCalls := b.collectStopWrapperCalls(body)
 	channels := b.buildChannelSourceIndex(body)
 	closeCalls := b.closeCallsByChannel(body, channels)
+	var joinGuards joinChannelGuards
+	joinGuardsIndexed := false
 
 	for _, c := range cancels {
 		if !c.binding.Called {
@@ -8775,7 +8777,17 @@ func (b *builder) computeOrdering(groups []*groupState, cancels []*cancelState, 
 		// (Add/Go), not at function entry: a path that never started a
 		// worker has nothing to join (audit finding F3). Stop-before-wait
 		// below still reasons from entry, which is a separate question.
-		bypassed, known := liveExitReachable(g, callSitesOf(gr.startCalls, callSites), nil, joinSites, nil)
+		starts := callSitesOf(gr.startCalls, callSites)
+		bypassed, known := liveExitReachable(g, starts, nil, joinSites, nil)
+		if bypassed {
+			if !joinGuardsIndexed {
+				joinGuards = b.indexJoinChannelGuards(body, g)
+				joinGuardsIndexed = true
+			}
+			if skip := joinGuards.skipNilEdges(starts); skip != nil {
+				bypassed, _ = liveExitReachable(g, starts, nil, joinSites, skip)
+			}
+		}
 		if known {
 			onAllPaths := !bypassed
 			gr.group.JoinedOnAllPaths = &onAllPaths
