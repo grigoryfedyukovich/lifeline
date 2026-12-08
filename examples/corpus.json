@@ -271,6 +271,18 @@
         "StartPartial"
       ],
       "unsupported_targets": 0
+    },
+    {
+      "name": "stop_order_finite_workers",
+      "feature": "Finite context-aware work can finish before owner cancellation",
+      "source": "Mutation Judge e0d6f99 and golangci-lint 25c5369",
+      "rules": [
+        "LL1005"
+      ],
+      "functions": [
+        "Blocked"
+      ],
+      "unsupported_targets": 0
     }
   ]
 }

@@ -160,15 +160,18 @@ The **Expected** column lists results asserted by `tests/integration`. Examples 
 
 ## Recent-feature experiment corpus
 
-The 29 cases in [corpus.json](corpus.json) add paired warning/clean controls for
+The 30 cases in [corpus.json](corpus.json) add paired warning/clean controls for
 recent changes: local `var` cancellation, constant conditions, asynchronous
 joins, closure invocation, nested goroutines, richer stop-signal correlation,
 helper/wrapper join ordering, handoff status, and imported constructors. The
 [local closure launch case](local_closure_goroutines/) pairs a finite worker
 started at two sites with an endless worker. The
 [optional worker pool case](join_optional_worker_pool/) pairs a queue-guarded
-join with an early return that skips the join. The manifest records source
-provenance and expected rules/status, which integration tests enforce.
+join with an early return that skips the join. The
+[finite worker case](stop_order_finite_workers/) pairs context-aware work
+that can finish on its own with a worker that blocks on cancellation. The
+manifest records source provenance and expected rules/status, which integration
+tests enforce.
 
 Run `make experiments EXPERIMENT_OUT=/tmp/lifeline-experiments-current` for all
 examples plus `net/http`, or use `scripts/run_experiments.py --features-only`

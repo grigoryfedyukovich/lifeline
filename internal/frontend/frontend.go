@@ -7040,9 +7040,8 @@ type stopSignal struct {
 // own signal, and which ignored when a deferred call really runs.
 //
 // What counts as this group's stop signal:
-//   - a call to the cancel function of a context some worker of this group
-//     uses, directly or through contexts derived from it (the workers are the
-//     `go` statements, and Go calls, that start this group's accounting);
+//   - a call to the cancel function of a context whose Done channel a worker
+//     of this group must receive from to complete, including derived contexts;
 //   - close(ch), when a worker of this group demonstrably receives from ch;
 //   - a configured stop_wrapper call, which names no channel/context/worker,
 //     so its relation to the group is assumed, and said to be (the group's
@@ -7142,7 +7141,7 @@ func (b *builder) computeStopOrdering(gr *groupState, cancels []*cancelState, wr
 		gr.group.Evidence = append(gr.group.Evidence, model.Evidence{Kind: "stop-after-wait", Message: "a worker of this group receives from a channel that is only ever closed after this Wait: " + describeStopOrder(stops, waits)})
 	case hasContext && !hasChannel:
 		gr.group.StopCorrelation = "worker-context"
-		gr.group.Evidence = append(gr.group.Evidence, model.Evidence{Kind: "stop-after-wait", Message: "a worker of this group uses a context whose cancel function is only ever called after this Wait: " + describeStopOrder(stops, waits)})
+		gr.group.Evidence = append(gr.group.Evidence, model.Evidence{Kind: "stop-after-wait", Message: "a worker must receive from a context's Done channel to complete; the recognized cancel calls run after this Wait: " + describeStopOrder(stops, waits)})
 	default:
 		gr.group.StopCorrelation = "worker-signal"
 		gr.group.Evidence = append(gr.group.Evidence, model.Evidence{Kind: "stop-after-wait", Message: "recognized stop signals used by this group's workers are only ever sent after this Wait: " + describeStopOrder(stops, waits)})
@@ -7210,10 +7209,16 @@ func (b *builder) stopSignalsFor(gr *groupState, cancels []*cancelState, wrapper
 			}
 		}
 		for _, c := range cancels {
-			if !c.binding.Called || c.ctxObj == nil || !derivesFromAny(used, c.ctxObj, parents) {
+			if c.ctxObj == nil || !derivesFromAny(used, c.ctxObj, parents) {
 				continue
 			}
+			if c.binding.Escapes {
+				// A worker or other recipient can cancel independently of
+				// the owner's Wait. Its stop cannot be ordered here.
+				placeable = false
+			}
 			add(c.callSites, "worker-context")
+			add(c.mayCalls, "worker-context")
 		}
 	}
 	usedChannels := b.workerStopChannels(gr, body, channels)
@@ -7712,182 +7717,119 @@ func unparenExpr(expr ast.Expr) ast.Expr {
 	}
 }
 
-// contextFieldsUsedByParam returns explicit context-field paths read through
-// parameter index by a visible same-package worker/helper body. Besides direct
-// reads, it follows statically resolved same-package helper calls and composes
-// the caller's argument prefix with the callee's field paths. This is the
-// context analogue of channelFieldsUsedByParam: unresolved callbacks or
-// interface dispatch simply contribute no verified relation.
+// contextFieldsUsedByParam reports the context paths through one parameter
+// whose Done channel blocks completion. The empty path denotes the parameter
+// itself. Recursive, partial summaries are not cached.
 func (b *builder) contextFieldsUsedByParam(fn *types.Func, index int) map[string]bool {
 	out, _ := b.contextFieldsUsedByParamRec(fn, index, map[channelParamKey]bool{})
 	return out
 }
 
-// contextFieldsUsedByParamRec also reports whether the summary was complete.
-// A recursion edge returns no evidence and complete=false; every caller on that
-// stack still keeps direct/other-helper evidence it can prove, but none of
-// those cycle-dependent results are cached. A later top-level query can then
-// recompute the cycle from the other entry point instead of reusing a stale
-// partial result.
 func (b *builder) contextFieldsUsedByParamRec(fn *types.Func, index int, stack map[channelParamKey]bool) (map[string]bool, bool) {
-	out := map[string]bool{}
-	if fn == nil || index < 0 {
-		return out, true
-	}
-	if b.contextFieldUseMemo == nil {
-		b.contextFieldUseMemo = map[channelParamKey]map[string]bool{}
-	}
 	key := channelParamKey{fn: fn, index: index}
 	if cached, ok := b.contextFieldUseMemo[key]; ok {
-		for path := range cached {
-			out[path] = true
-		}
-		return out, true
+		return cached, true
 	}
 	if stack[key] {
-		return out, false
+		return nil, false
 	}
-	stack[key] = true
-	defer delete(stack, key)
 	decl := b.funcs[fn]
 	if decl == nil || decl.Body == nil {
-		b.contextFieldUseMemo[key] = out
-		return out, true
+		return nil, true
 	}
 	param := paramObjectAtIndex(b.in.Info, decl, index)
 	if param == nil {
-		b.contextFieldUseMemo[key] = out
-		return out, true
+		return nil, true
 	}
+	stack[key] = true
+	defer delete(stack, key)
+
 	aliases := stableStructuredPointerAliases(decl.Body, b.in.Info)
-	paramRoot := canonicalStorageBase(param, aliases)
+	root := canonicalStorageBase(param, aliases)
 	complete := true
-	b.inspect(decl.Body, func(n ast.Node) bool {
-		if n == nil {
-			return true
-		}
-		if _, ok := n.(*ast.FuncLit); ok {
-			return false
-		}
-		switch x := n.(type) {
-		case *ast.SelectorExpr:
-			selection := b.in.Info.Selections[x]
-			if selection != nil && selection.Kind() == types.FieldVal && isContextType(selection.Obj().Type(), b.contextInterface) {
-				if base, path, ok := localFieldPath(x, b.in.Info); ok && canonicalStorageBase(base, aliases) == paramRoot && path != "" {
-					out[path] = true
-				}
-			}
-		case *ast.CallExpr:
-			callee := b.resolveCalleeFunc(x.Fun)
-			if callee == nil || b.funcs[callee] == nil {
-				break
-			}
-			for i, arg := range x.Args {
-				base, prefix, ok := localFieldPath(arg, b.in.Info)
-				if !ok || canonicalStorageBase(base, aliases) != paramRoot {
-					continue
-				}
-				fields, childComplete := b.contextFieldsUsedByParamRec(callee, i, stack)
-				if !childComplete {
-					complete = false
-				}
-				for field := range fields {
-					out[joinFieldPath(prefix, field)] = true
-				}
-			}
-		}
-		return true
+	paths := b.blockingContextPaths(decl.Body, nil, aliases, func(call *ast.CallExpr) []contextFieldKey {
+		return b.contextWaitsViaCall(call, aliases, root, func(callee *types.Func, index int) map[string]bool {
+			fields, childComplete := b.contextFieldsUsedByParamRec(callee, index, stack)
+			complete = complete && childComplete
+			return fields
+		})
 	})
-	if complete {
-		b.contextFieldUseMemo[key] = map[string]bool{}
-		for path := range out {
-			b.contextFieldUseMemo[key][path] = true
+	out := map[string]bool{}
+	for path := range paths {
+		if path.base == root {
+			out[path.field] = true
 		}
+	}
+	if complete && !b.cancelled() {
+		if b.contextFieldUseMemo == nil {
+			b.contextFieldUseMemo = map[channelParamKey]map[string]bool{}
+		}
+		b.contextFieldUseMemo[key] = out
 	}
 	return out, complete
 }
 
-// workerContexts returns the context objects used by gr's workers: the
-// goroutines (`go` statements anywhere in body) and Go calls that start this
-// group's accounting. Besides direct context variables, it resolves explicit
-// local context-field paths so `s := service{worker: worker{ctx: ctx}}; go
-// func(){ <-s.worker.ctx.Done() }()` is related to ctx's cancel function
-// (audit finding F7).
+// workerContexts returns context sources that a recognized member of the
+// group must wait on to complete. Context polling and optional stop paths
+// do not impose a stop-before-join order.
 func (b *builder) workerContexts(gr *groupState, body *ast.BlockStmt) map[types.Object]bool {
 	used := map[types.Object]bool{}
 	fields, aliases := b.contextFieldSources(body)
-	addExpr := func(expr ast.Node) {
-		for obj := range objectsUsed(expr, b.in.Info, true) {
-			if isContextType(obj.Type(), b.contextInterface) {
-				used[obj] = true
-			}
+	add := func(path contextFieldKey) {
+		if path.field == "" {
+			used[path.base] = true
+			return
 		}
-		b.inspect(expr, func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.SelectorExpr:
-				selection := b.in.Info.Selections[x]
-				if selection == nil || selection.Kind() != types.FieldVal || !isContextType(selection.Obj().Type(), b.contextInterface) {
-					return true
-				}
-				if base, path, ok := localFieldPath(x, b.in.Info); ok && path != "" {
-					base = canonicalStorageBase(base, aliases)
-					for src := range fields[contextFieldKey{base: base, field: path}] {
-						used[src] = true
-					}
-				}
-			case *ast.CallExpr:
-				callee := b.resolveCalleeFunc(x.Fun)
-				if callee == nil || b.funcs[callee] == nil {
-					return true
-				}
-				for i, arg := range x.Args {
-					base, prefix, ok := localFieldPath(arg, b.in.Info)
-					if !ok || base == nil {
-						continue
-					}
-					base = canonicalStorageBase(base, aliases)
-					for field := range b.contextFieldsUsedByParam(callee, i) {
-						path := joinFieldPath(prefix, field)
-						for src := range fields[contextFieldKey{base: base, field: path}] {
-							used[src] = true
-						}
-					}
-				}
-			}
-			return true
+		path.base = canonicalStorageBase(path.base, aliases)
+		for src := range fields[path] {
+			used[src] = true
+		}
+	}
+	waitPaths := func(worker *ast.BlockStmt, done types.Object) map[contextFieldKey]bool {
+		localAliases := stableStructuredPointerAliases(worker, b.in.Info)
+		return b.blockingContextPaths(worker, done, localAliases, func(call *ast.CallExpr) []contextFieldKey {
+			return b.contextWaitsViaCall(call, localAliases, nil, b.contextFieldsUsedByParam)
 		})
 	}
-	addLit := func(lit *ast.FuncLit) {
-		addExpr(lit.Body)
+	addLit := func(lit *ast.FuncLit, done types.Object) {
+		for path := range waitPaths(lit.Body, done) {
+			add(path)
+		}
 	}
 	b.inspect(body, func(n ast.Node) bool {
 		gs, ok := n.(*ast.GoStmt)
 		if !ok {
 			return true
 		}
-		if lit, ok := gs.Call.Fun.(*ast.FuncLit); ok {
+		if lit, ok := ast.Unparen(gs.Call.Fun).(*ast.FuncLit); ok {
 			if bodyCallsMethodOn(lit.Body, gr.obj, "Done", b.in.Info) {
-				addLit(lit)
+				addLit(lit, gr.obj)
 			}
 			return true
 		}
-		if b.calleeDoneEffect(gs.Call, gr.obj).Has(model.EffectMay) {
-			fn, _ := calledObject(gs.Call.Fun, b.in.Info).(*types.Func)
-			for i, arg := range gs.Call.Args {
-				addExpr(arg)
-				if fn == nil {
-					continue
-				}
-				base, prefix, ok := localFieldPath(arg, b.in.Info)
-				if !ok || base == nil {
-					continue
-				}
-				base = canonicalStorageBase(base, aliases)
-				for field := range b.contextFieldsUsedByParam(fn, i) {
-					path := joinFieldPath(prefix, field)
-					for src := range fields[contextFieldKey{base: base, field: path}] {
-						used[src] = true
-					}
+		if !b.calleeDoneEffect(gs.Call, gr.obj).Has(model.EffectMay) {
+			return true
+		}
+		fn, _ := calledObject(gs.Call.Fun, b.in.Info).(*types.Func)
+		decl := b.funcs[fn]
+		if decl == nil {
+			return true
+		}
+		index := argumentIndexOf(gs.Call, gr.obj, fn, b.in.Info, nil)
+		done := paramObjectAtIndex(b.in.Info, decl, index)
+		if done == nil {
+			return true
+		}
+		paths := waitPaths(decl.Body, done)
+		for i, arg := range gs.Call.Args {
+			param := paramObjectAtIndex(b.in.Info, decl, i)
+			base, prefix, ok := localFieldPath(arg, b.in.Info)
+			if !ok || param == nil {
+				continue
+			}
+			for path := range paths {
+				if path.base == param {
+					add(contextFieldKey{base, joinFieldPath(prefix, path.field)})
 				}
 			}
 		}
@@ -7898,8 +7840,8 @@ func (b *builder) workerContexts(gr *groupState, body *ast.BlockStmt) map[types.
 			continue
 		}
 		for _, arg := range call.Args {
-			if lit, ok := arg.(*ast.FuncLit); ok {
-				addLit(lit)
+			if lit, ok := ast.Unparen(arg).(*ast.FuncLit); ok {
+				addLit(lit, nil)
 			}
 		}
 	}

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Require a worker to wait on context cancellation before reporting LL1005 for a late cancel.
 - Honor stable non-nil queue guards when verifying that an optional worker pool is joined.
 - Resolve goroutine launches through single-assignment local closures, including their captured context stop signals.
 

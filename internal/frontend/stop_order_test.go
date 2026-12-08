@@ -57,6 +57,52 @@ func TestStopOrder_Matrix(t *testing.T) {
 	}
 }
 
+func TestStopOrder_RequiresCancellationToComplete(t *testing.T) {
+	tests := []struct{ name, worker, want string }{
+		{"finite context-aware work", "if ctx.Err() != nil { return }", ""},
+		{"context only forwarded to finite helper", "inspectContext(ctx)", ""},
+		{"select can complete without cancellation", "select { case <-ctx.Done(): case <-ready: }", ""},
+		{"optional blocking wait", "if c { <-ctx.Done() }", ""},
+		{"only cancellation exits the loop", "for { select { case <-ctx.Done(): return; case <-ready: } }", "LL1005"},
+		{"both branches wait on the same context", "if c { <-ctx.Done() } else { <-ctx.Done() }", "LL1005"},
+		{"named helper must receive", "awaitContext(ctx)", "LL1005"},
+		{"conditional helper receive", "maybeAwaitContext(ctx, c)", ""},
+		{"worker can cancel", "if c { cancel() }; <-ctx.Done()", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src := stopCase("ready := make(chan struct{}); close(ready); defer cancel(); "+
+				"wg.Add(1); go func() { defer wg.Done(); "+tt.worker+" }(); wg.Wait()") + `
+func inspectContext(ctx context.Context) { _ = ctx.Err() }
+func awaitContext(ctx context.Context) { <-ctx.Done() }
+func maybeAwaitContext(ctx context.Context, c bool) { if c { <-ctx.Done() } }
+`
+			if got := rulesOnly(findings(t, src)); got != tt.want {
+				t.Fatalf("rules = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestStopOrder_DoneBeforeContextWaitIsNotAJoinDependency(t *testing.T) {
+	src := stopCase(`defer cancel()
+	wg.Add(1)
+	go func() { wg.Done(); <-ctx.Done() }()
+	wg.Wait()
+`)
+	if got := rulesOnly(findings(t, src)); got != "" {
+		t.Fatalf("rules = %q, want no findings", got)
+	}
+	src = stopCase(`defer cancel()
+	wg.Add(1)
+	go func() { <-ctx.Done(); wg.Done() }()
+	wg.Wait()
+`)
+	if got := rulesOnly(findings(t, src)); got != "LL1005" {
+		t.Fatalf("rules = %q, want LL1005", got)
+	}
+}
+
 func TestStopOrder_TwoIndependentGroupsAndSignals(t *testing.T) {
 	two := func(body string) string {
 		return stopHeader + `func f(parent context.Context) {
@@ -557,7 +603,7 @@ func TestStopOrder_ContextHelperRecursionDoesNotCachePartialSummary(t *testing.T
 import ("context"; "sync")
 type cycleHolder struct { ctx context.Context }
 func cycleA(h cycleHolder, n int) { if n > 0 { cycleB(h, n-1) }; <-h.ctx.Done() }
-func cycleB(h cycleHolder, n int) { if n > 0 { cycleA(h, n-1) } }
+func cycleB(h cycleHolder, n int) { cycleA(h, n-1) }
 func workerCycleA(h cycleHolder, wg *sync.WaitGroup) { defer wg.Done(); cycleA(h, 1) }
 func workerCycleB(h cycleHolder, wg *sync.WaitGroup) { defer wg.Done(); cycleB(h, 1) }
 func f(parent context.Context) {
